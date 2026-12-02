@@ -1,10 +1,11 @@
 {
   "camera": {
-    "source": "demo",
-    "device_id": "",
+  "source": "hik",
+  "device_id": "10.96.81.3",
     "exposure_auto": false,
     "exposure_us": 20000,
     "gain": 0.0,
+    "use_mvs_params": true,
     "fps_limit": 8.0,
     "file_dir": "",
     "file_loop": true
@@ -84,9 +85,14 @@
   "paths": {
     "dataset": "dataset",
     "model": "model/ring_model.json",
-    "captures": "captures",
-    "events": "captures/events",
-    "logs": "logs"
+    "captures": "pic",
+    "events": "pic/events",
+    "logs": "logs",
+    "inbox": "pic/inbox",
+    "done": "pic/done",
+    "reject": "pic/reject",
+    "overlay": "pic/overlay",
+    "judgments": "pic/judgments.jsonl"
   },
   "demo_flow": {
     "source_dir": "dataset",
@@ -107,7 +113,8 @@
     "bearing_confirm": 2,
     "alarm_enabled": true,
     "alarm_sound": "",
-    "save_captures": true
+    "save_captures": true,
+    "poll_ms": 100
   },
-  "app_version": "1.0.7"
+  "app_version": "1.1.0"
 }

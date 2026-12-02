@@ -10,12 +10,13 @@ from typing import Any, Dict
 
 @dataclass
 class CameraConfig:
-    """相机接入参数。source: demo | hik | files。"""
-    source: str = "demo"
+    """相机接入参数。source: hik（海康相机）| files（本地图片序列，离线调试用）。"""
+    source: str = "hik"
     device_id: str = ""                 # 海康 IP 或设备序号
     exposure_auto: bool = False         # 建议固定曝光，避免判定基准漂移
     exposure_us: int = 20000            # 曝光时间（微秒）
     gain: float = 0.0                   # 增益（dB），建议 0
+    use_mvs_params: bool = True         # True=沿用 MVS 客户端调好的曝光/增益，程序不覆盖
     fps_limit: float = 8.0              # 连续采集最大频率，0 表示不限
     file_dir: str = ""                  # source=files 时的图片目录
     file_loop: bool = True              # 图片序列是否循环播放
@@ -138,16 +139,22 @@ class AutoFlowConfig:
     alarm_enabled: bool = True
     alarm_sound: str = ""
     save_captures: bool = True
+    poll_ms: int = 100              # 消费线程轮询 inbox 的间隔
 
 
 @dataclass
 class PathConfig:
-    """相对程序目录的路径。"""
+    """相对程序目录的路径。相机抓拍照片统一放在 pic/ 下。"""
     dataset: str = "dataset"
     model: str = "model/ring_model.json"
-    captures: str = "captures"
-    events: str = "captures/events"
+    captures: str = "pic"
+    events: str = "pic/events"
     logs: str = "logs"
+    inbox: str = "pic/inbox"        # 生产端落图、消费端读取的唯一缓冲
+    done: str = "pic/done"          # 已判定归档
+    reject: str = "pic/reject"      # 解码失败
+    overlay: str = "pic/overlay"    # 判定标注，可回溯
+    judgments: str = "pic/judgments.jsonl"  # 逐帧记录
 
 
 @dataclass
@@ -157,7 +164,7 @@ class AppConfig:
     paths: PathConfig = field(default_factory=PathConfig)
     demo_flow: DemoFlowConfig = field(default_factory=DemoFlowConfig)
     auto_flow: AutoFlowConfig = field(default_factory=AutoFlowConfig)
-    app_version: str = "1.0.7"
+    app_version: str = "1.1.0"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

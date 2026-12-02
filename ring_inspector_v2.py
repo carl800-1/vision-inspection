@@ -32,9 +32,11 @@ from vision_app.config import AppConfig, load_config, save_config
 from vision_app.demo_flow import DemoFlow, PASS, FAIL
 from vision_app.detectors import VisionPipeline
 from vision_app.imageio import imread_unicode, imwrite_unicode
+from vision_app.photo_queue import PhotoQueue
+from vision_app.judge_worker import JudgeWorker
 from vision_app.model import Model
 from vision_app.state_machine import CycleState, Event, PokerStateMachine, StableSignal
-from vision_app.camera import create_backend, HikCameraBackend, DemoBackend
+from vision_app.camera import create_backend, HikCameraBackend, FileSequenceBackend
 
 
 def app_dir():
@@ -51,10 +53,6 @@ def resource_path(rel):
 
 HERE = app_dir()
 CONFIG_PATH = os.path.join(HERE, "config.json")
-DEMO_IMAGES = {
-    "有环特写（已放置）": resource_path(os.path.join("demo_images", "with_ring_closeup.png")),
-    "无环特写（未放置）": resource_path(os.path.join("demo_images", "without_ring_closeup.png")),
-}
 
 
 def bgr_to_qimage(bgr):
@@ -112,14 +110,14 @@ class GrabWorker(QThread):
 
 
 class AutoShotWorker(QThread):
-    """自动流程用：每次启动只拍一张、判一张，成功/失败都发信号。"""
-    shot_ready = Signal(object, object)   # (frame, DetectionResult)
+    """自动流程生产端：只取一张 + 原子落盘到 inbox，判定交给 JudgeWorker。"""
+    shot_ready = Signal(int)              # seq
     failed = Signal(str, str)             # (阶段, 原因)
 
-    def __init__(self, backend, pipeline, parent=None):
+    def __init__(self, backend, queue: PhotoQueue, parent=None):
         super().__init__(parent)
         self.backend = backend
-        self.pipeline = pipeline
+        self.queue = queue
 
     def run(self):
         try:
@@ -131,20 +129,17 @@ class AutoShotWorker(QThread):
             self.failed.emit("拍照失败", "取帧为空或超时")
             return
         try:
-            res = self.pipeline.detect(frame)
+            seq = self.queue.atomic_write(frame)
         except Exception as exc:
-            self.failed.emit("检测失败", str(exc))
+            self.failed.emit("落盘失败", str(exc))
             return
-        if res is None:
-            self.failed.emit("检测失败", "检测结果为空")
-            return
-        self.shot_ready.emit(frame, res)
+        self.shot_ready.emit(seq)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("环形轴承防错检测系统 v1.0.7  ·  裁剪模板判定 + 自动拍照 / 流程演示")
+        self.setWindowTitle("环形轴承防错检测系统 v1.1.0  ·  队列解耦判定 + 自动拍照 / 流程演示")
         self.resize(1320, 960)
 
         self.cfg = load_config(CONFIG_PATH)
@@ -167,6 +162,8 @@ class MainWindow(QMainWindow):
         self.auto_timer = QTimer(self)
         self.auto_timer.timeout.connect(self._auto_tick)
         self.auto_worker = None
+        self.photo_queue = None          # v1.1.0 生产/消费解耦的照片队列
+        self.judge_worker = None         # 消费线程
         self.auto_running = False
         self.auto_alarm_timer = QTimer(self)
         self.auto_alarm_timer.timeout.connect(self._auto_blink_alarm)
@@ -204,7 +201,7 @@ class MainWindow(QMainWindow):
 
         self.statusbar = QStatusBar()
         self.setStatusBar(self.statusbar)
-        self.statusbar.showMessage("就绪 · 无相机时可用演示模式或打开图片验证")
+        self.statusbar.showMessage("就绪 · 点「刷新」枚举相机 IP，连接后可在参数设置页调试曝光/增益")
 
     def _build_detect_tab(self):
         page = QWidget()
@@ -253,7 +250,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.source_combo = QComboBox()
         self.source_combo.setEditable(True)
-        self.source_combo.setPlaceholderText("设备 IP / 目录")
+        self.source_combo.setPlaceholderText("相机 IP（点刷新枚举 / 可手动输入）")
         row.addWidget(self.source_combo)
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.clicked.connect(self._refresh_devices)
@@ -262,14 +259,12 @@ class MainWindow(QMainWindow):
         row2 = QHBoxLayout()
         self.connect_btn = QPushButton("连接")
         self.connect_btn.clicked.connect(self._toggle_connect)
-        self.demo_btn = QPushButton("演示模式")
-        self.demo_btn.setCheckable(True)
-        self.demo_btn.setChecked(True)
-        self.demo_btn.clicked.connect(self._apply_demo_mode)
+        self.cam_settings_btn = QPushButton("相机设置")
+        self.cam_settings_btn.clicked.connect(self._open_camera_settings)
         row2.addWidget(self.connect_btn)
-        row2.addWidget(self.demo_btn)
+        row2.addWidget(self.cam_settings_btn)
         v1.addLayout(row2)
-        self.status_label = QLabel("状态：演示模式")
+        self.status_label = QLabel("状态：未连接（点刷新枚举相机）")
         v1.addWidget(self.status_label)
         right.addWidget(g1)
 
@@ -522,7 +517,7 @@ class MainWindow(QMainWindow):
         f1 = QGridLayout(g1)
         f1.addWidget(QLabel("图源"), 0, 0)
         self.cfg_source = QComboBox()
-        self.cfg_source.addItems(["demo", "hik", "files"])
+        self.cfg_source.addItems(["hik", "files"])
         f1.addWidget(self.cfg_source, 0, 1)
         f1.addWidget(QLabel("设备 / IP"), 1, 0)
         self.cfg_device = QComboBox()
@@ -544,8 +539,16 @@ class MainWindow(QMainWindow):
         self.cfg_filedir = QComboBox()
         self.cfg_filedir.setEditable(True)
         f1.addWidget(self.cfg_filedir, 5, 1)
-        self.cfg_exp_auto = QCheckBox("自动曝光（不建议）")
+        self.cfg_exp_auto = QCheckBox("程序自动曝光（不建议；会覆盖 MVS 参数）")
         f1.addWidget(self.cfg_exp_auto, 6, 0, 1, 2)
+        self.cfg_use_mvs = QCheckBox("沿用 MVS 调好的曝光/增益（勾选后程序不覆盖，推荐）")
+        self.cfg_use_mvs.setToolTip(
+            "勾选=连接后不写曝光/增益，完全保留 MVS 客户端里调好的值；\n"
+            "取消勾选=程序按上方「曝光/增益」强制写入相机（两者互斥）")
+        f1.addWidget(self.cfg_use_mvs, 7, 0, 1, 2)
+        self.cam_test_btn = QPushButton("测试相机连接（枚举 / 打开 / 取一帧 / 读参数）")
+        self.cam_test_btn.clicked.connect(self._test_camera_connection)
+        f1.addWidget(self.cam_test_btn, 8, 0, 1, 2)
         v.addWidget(g1)
 
         g2 = QGroupBox("判定")
@@ -619,7 +622,7 @@ class MainWindow(QMainWindow):
         f4.addWidget(self.auto_confident, 4, 0, 1, 2)
         self.auto_alarm_enabled = QCheckBox("漏装时报警（蜂鸣+闪烁）")
         f4.addWidget(self.auto_alarm_enabled, 5, 0, 1, 2)
-        self.auto_save = QCheckBox("保存每张自动照片到 captures/auto")
+        self.auto_save = QCheckBox("保存每张自动照片到 pic/auto")
         f4.addWidget(self.auto_save, 6, 0, 1, 2)
         v.addWidget(g4)
 
@@ -652,11 +655,13 @@ class MainWindow(QMainWindow):
         c = self.cfg
         self.cfg_source.setCurrentText(c.camera.source)
         self.cfg_device.setEditText(c.camera.device_id)
+        self.source_combo.setEditText(c.camera.device_id)
         self.cfg_exposure.setValue(c.camera.exposure_us)
         self.cfg_gain.setValue(c.camera.gain)
         self.cfg_fps.setValue(c.camera.fps_limit)
         self.cfg_filedir.setEditText(c.camera.file_dir)
         self.cfg_exp_auto.setChecked(c.camera.exposure_auto)
+        self.cfg_use_mvs.setChecked(getattr(c.camera, "use_mvs_params", True))
 
         d = c.detect
         self.cfg_ring_mode.setCurrentText(d.ring_mode)
@@ -685,6 +690,7 @@ class MainWindow(QMainWindow):
         c.camera.fps_limit = self.cfg_fps.value()
         c.camera.file_dir = self.cfg_filedir.currentText().strip()
         c.camera.exposure_auto = self.cfg_exp_auto.isChecked()
+        c.camera.use_mvs_params = self.cfg_use_mvs.isChecked()
 
         d = c.detect
         d.ring_mode = self.cfg_ring_mode.currentText()
@@ -775,39 +781,33 @@ class MainWindow(QMainWindow):
         self.absent_label.setStyleSheet(self._STYLE_OFF)
 
     # -------------------------------------------------------------- 相机控制
+    def _open_camera_settings(self):
+        """相机设置入口：切到参数设置页，用户可改 IP/曝光/增益/帧率并测试连接。"""
+        idx = self.tabs.indexOf(self.findChild(QScrollArea))
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+        self._log("已打开参数设置：可修改相机 IP/曝光/增益，并用「测试相机连接」排查")
+
     def _refresh_devices(self):
-        source = self.cfg_source.currentText()
+        """刷新只枚举海康相机；本地图片序列不属于相机连接区，不在此展示。"""
         try:
-            if source == "hik":
-                devices = HikCameraBackend().enumerate()
-                self.cfg_device.clear()
-                self.cfg_device.addItems(devices or ["未发现相机"])
-                self.source_combo.clear()
-                self.source_combo.addItems(devices or ["未发现相机"])
-                self._log(f"枚举海康相机：{len(devices)} 台")
-            elif source == "files":
-                self.source_combo.clear()
-                self.source_combo.addItem(self.cfg.camera.file_dir or "未设置图片目录")
-                self._log("已切换到本地图片序列")
-            else:
-                self._log("当前图源无需枚举设备")
+            devices = HikCameraBackend().enumerate()
+            self.cfg_device.clear()
+            self.cfg_device.addItems(devices or ["未发现相机"])
+            current = self.source_combo.currentText().strip()
+            self.source_combo.clear()
+            self.source_combo.addItems(devices or ["未发现相机"])
+            if current in devices:
+                self.source_combo.setCurrentText(current)
+            self._log(f"枚举海康相机：{len(devices)} 台" +
+                      (f"（{', '.join(devices)}）" if devices else "，请检查网线/供电/IP 与 MVS 是否占用"))
+            self._set_status(
+                f"发现 {len(devices)} 台相机，选择 IP 后点连接" if devices
+                else "未发现相机：检查网线/供电/同网段/MVS 占用",
+                "#185FA5" if devices else "#A32D2D")
         except Exception as exc:
             self._log(f"枚举失败：{exc}")
             QMessageBox.warning(self, "枚举失败", str(exc))
-
-    def _apply_demo_mode(self, checked=None):
-        if self.auto_running:
-            self._auto_stop("切换演示模式，自动流程停止")
-        if self.connected or self.grabbing:
-            self._stop_grab()
-            self._disconnect()
-        self.demo_btn.setChecked(True)
-        self.cfg_source.setCurrentText("demo")
-        self.source_combo.clear()
-        self.source_combo.addItems(list(DEMO_IMAGES.keys()) + ["交替循环"])
-        self.source_combo.setCurrentText("交替循环")
-        self._set_status("演示模式", "#185FA5")
-        self._log("已切换演示模式")
 
     def _toggle_connect(self):
         if self.connected:
@@ -818,25 +818,101 @@ class MainWindow(QMainWindow):
     def _connect(self):
         if self.auto_running:
             self._auto_stop("切换相机连接，自动流程停止")
-        if self.demo_btn.isChecked():
-            self._log("演示模式请直接点连续采集")
-            return
-        device = self.source_combo.currentText().strip()
+        source = "hik" if self.cfg.camera.source not in ("files", "file", "folder") \
+            else self.cfg.camera.source
+        self.cfg.camera.source = source
+        if source == "hik":
+            device = self.source_combo.currentText().strip()
+            if not device or device == "未发现相机":
+                QMessageBox.information(self, "提示", "请先点「刷新」枚举相机，或手动输入相机 IP")
+                return
+        else:
+            device = self.cfg.camera.file_dir.strip()
+            if not device or not os.path.isdir(device):
+                QMessageBox.information(self, "提示", "请先在参数设置页设置有效的「图片目录」")
+                return
         try:
-            self.backend = create_backend(self.cfg.camera, DEMO_IMAGES)
-            if isinstance(self.backend, DemoBackend):
-                self.backend.source_key = device or "交替循环"
-            else:
-                self.backend.connect(device)
+            self.backend = create_backend(self.cfg.camera)
+            self.backend.connect(device)
+            if isinstance(self.backend, HikCameraBackend):
                 self.backend.configure(self.cfg.camera)
             self.connected = True
             self.connect_btn.setText("断开")
-            self._set_status(f"已连接 {device}", "#0F6E56")
-            self._log(f"已连接：{device}")
+            c = self.cfg.camera
+            if source == "hik":
+                mp = getattr(self.backend, "mvs_params", {}) or {}
+                if c.use_mvs_params and mp:
+                    exp = mp.get("ExposureTime", "?")
+                    exp_s = f"{float(exp):.0f}μs" if isinstance(exp, (int, float)) else str(exp)
+                    gain = mp.get("Gain", "?")
+                    gain_s = f"{float(gain):g}dB" if isinstance(gain, (int, float)) else str(gain)
+                    auto = mp.get("ExposureAuto", "?")
+                    detail = (f"MVS 参数：曝光 {exp_s} · 增益 {gain_s} "
+                              f"· 自动曝光 {auto} · 限帧 {c.fps_limit:g}fps")
+                else:
+                    detail = (f"程序参数：曝光 {int(c.exposure_us)}μs · 增益 {c.gain:g}dB"
+                              f" · 限帧 {c.fps_limit:g}fps")
+            else:
+                detail = f"图片目录：{c.file_dir}"
+            self._set_status(f"已连接 {device}｜{detail}", "#0F6E56")
+            self._log(f"已连接：{device}（{self.backend.name}）  {detail}")
         except Exception as exc:
             self.backend = None
-            QMessageBox.critical(self, "连接失败", str(exc))
+            self.connected = False
+            self.connect_btn.setText("连接")
+            QMessageBox.critical(self, "连接失败",
+                                 f"{exc}\n\n排查：关闭 MVS 客户端释放相机；确认 IP 可 ping 通；"
+                                 f"参数设置页点「测试相机连接」看详细错误。")
+            self._set_status(f"连接失败：{exc}", "#A32D2D")
             self._log(f"连接失败：{exc}")
+
+    def _test_camera_connection(self):
+        """设置页调试按钮：枚举 → 打开 → 应用曝光/增益 → 取一帧 → 读关键参数 → 断开。"""
+        # 先同步设置页 UI 的值（不写盘），用当前填写的 IP / 曝光 / 增益测试
+        self._sync_config_from_ui()
+        c = self.cfg.camera
+        if c.source not in ("hik", "camera", "mv"):
+            QMessageBox.information(self, "提示", "请先把「图源」切为 hik 再测试相机连接")
+            return
+        dev = self.cfg_device.currentText().strip()
+        if not dev or dev == "未发现相机":
+            dev = self.source_combo.currentText().strip()
+        if not dev or dev == "未发现相机":
+            QMessageBox.information(self, "提示", "请先填写相机 IP，或先在检测页点「刷新」枚举")
+            return
+        if self.connected:
+            QMessageBox.information(self, "提示", "相机已被程序占用，请先点「断开」再测试")
+            return
+        lines = [f"IP: {dev}"]
+        backend = None
+        try:
+            devices = HikCameraBackend().enumerate()
+            lines.append(f"枚举到 {len(devices)} 台：{', '.join(devices) if devices else '无'}")
+            if devices and dev not in devices:
+                lines.append("注意：填写的 IP 不在枚举结果中，仍尝试直连")
+            backend = HikCameraBackend()
+            backend.connect(dev)
+            backend.configure(c)
+            lines.append("打开：成功")
+            for key in ("ExposureAuto", "ExposureTime", "Gain", "PixelFormat",
+                        "TriggerMode", "Width", "Height"):
+                try:
+                    lines.append(f"{key} = {backend.cam[key]}")
+                except Exception as exc:
+                    lines.append(f"{key} = <读取失败: {exc}>")
+            img = backend.grab()
+            lines.append(f"取帧：{'成功 ' + str(img.shape) if img is not None else '失败/超时'}")
+            verdict = "测试通过" if img is not None else "打开成功但取帧失败"
+            QMessageBox.information(self, f"相机连接测试 · {verdict}", "\n".join(lines))
+            self._log("相机连接测试：" + " | ".join(lines))
+        except Exception as exc:
+            lines.append(f"错误：{type(exc).__name__}: {exc}")
+            lines.append("排查：关闭 MVS 客户端；ping 相机 IP；确认同网段；exe 与相机同机运行")
+            QMessageBox.critical(self, "相机连接测试失败", "\n".join(lines))
+            self._log("相机连接测试失败：" + " | ".join(lines))
+        finally:
+            if backend is not None:
+                backend.disconnect()
 
     def _disconnect(self):
         if self.auto_running:
@@ -853,13 +929,8 @@ class MainWindow(QMainWindow):
         self._set_status("未连接", "#666")
 
     def _ensure_backend(self):
-        if self.demo_btn.isChecked():
-            if not isinstance(self.backend, DemoBackend):
-                self.backend = create_backend(self.cfg.camera, DEMO_IMAGES)
-                self.backend.source_key = self.source_combo.currentText() or "交替循环"
-            return True
         if not self.connected or self.backend is None:
-            QMessageBox.information(self, "提示", "请先连接相机")
+            QMessageBox.information(self, "提示", "请先连接相机（或把图源切为 files 用本地图片序列）")
             return False
         return True
 
@@ -1034,7 +1105,18 @@ class MainWindow(QMainWindow):
             self._log("连续采集已停止，切换到自动拍照")
         if not self._ensure_backend():
             return
-        self.auto.start()
+        # v1.1.0：建照片队列 + 启动消费线程（状态机只在消费线程内写）
+        pic_root = os.path.join(HERE, self.cfg.paths.captures)
+        self.photo_queue = PhotoQueue(pic_root,
+                                      max_retries=self.cfg.auto_flow.max_invalid_retries)
+        self.judge_worker = JudgeWorker(self.photo_queue, self.pipeline,
+                                        self.auto, self.cfg.auto_flow, self)
+        self.judge_worker.judged.connect(self._auto_on_judged)
+        self.judge_worker.read_fail.connect(self._auto_on_judge_fail)
+        self.judge_worker.backlog.connect(self._auto_on_backlog)
+        self.judge_worker.status.connect(self._auto_on_judge_status)
+        self.auto.start()                 # 先置 running，消费线程才不会把首帧当"未启动"
+        self.judge_worker.start()
         self.auto_running = True
         self.auto_timer.start(max(100, self.cfg.auto_flow.interval_ms))
         self.auto_start_btn.setText("停止自动拍照")
@@ -1056,6 +1138,9 @@ class MainWindow(QMainWindow):
         if self.auto_worker and self.auto_worker.isRunning():
             # 不阻塞 GUI 等待相机超时，线程自然结束后由 finished 信号回收
             self.auto_worker.finished.connect(self.auto_worker.deleteLater)
+        if self.judge_worker and self.judge_worker.isRunning():
+            self.judge_worker.stop()
+            self.judge_worker.finished.connect(self.judge_worker.deleteLater)
         self.auto_running = False
         self.auto.stop()
         self.auto_start_btn.setText("启动自动拍照")
@@ -1081,63 +1166,63 @@ class MainWindow(QMainWindow):
     def _auto_tick(self):
         if not self.auto_running:
             return
-        if (not self.demo_btn.isChecked()) and (not self.connected or self.backend is None):
+        if not self.connected or self.backend is None:
             self._auto_stop("相机已断开，自动拍照停止")
             return
-        # 优先检查超时：即使拍照一直失败，也要按时给出「漏装」报警
-        rec = self.auto.check_timeout()
-        if rec:
-            self._auto_after_record(rec)
-            if self.auto.state == AutoState.MISSING:
-                self._auto_stop("漏装：未取得下一张有效照片，流程停止并报警")
-            return
+        # v1.1.0：超时与判定都在 JudgeWorker 线程内，主线程只管按节拍拍照
         if self.auto_worker and self.auto_worker.isRunning():
-            return  # 上一张还没处理完，跳过本次节拍
-        self.auto_worker = AutoShotWorker(self.backend, self.pipeline, self)
-        self.auto_worker.shot_ready.connect(self._auto_on_shot)
+            return  # in_flight：相机串行，上一张没落盘完就跳过本拍
+        self.auto_worker = AutoShotWorker(self.backend, self.photo_queue, self)
+        self.auto_worker.shot_ready.connect(self._auto_on_shot_saved)
         self.auto_worker.failed.connect(self._auto_on_shot_error)
         self.auto_worker.start()
 
-    @Slot(object, object)
-    def _auto_on_shot(self, frame, res):
-        self.last_frame = frame
-        qimg = bgr_to_qimage(res.overlay)
-        if qimg and not self.preview.size().isEmpty():
-            self.preview.setPixmap(QPixmap.fromImage(
-                qimg.scaled(self.preview.size(), Qt.KeepAspectRatio,
-                            Qt.SmoothTransformation)))
+    @Slot(int)
+    def _auto_on_shot_saved(self, seq):
+        self._log(f"[拍照] 第 {seq} 张已落盘 inbox，等待判定")
 
-        # A 遮挡帧的环状态必然 UNCERTAIN（工件A盖住轴承），不能当无效照片拒收，
-        # 否则「检测到工件A → 安装结束」永远无法触发
-        if (self.cfg.auto_flow.require_confident and res.ring_state == "UNCERTAIN"
-                and not res.a_present):
-            rec = self.auto.on_invalid(
-                "检测失败：环状态 UNCERTAIN（置信不足）", event=AutoEvent.DETECT_FAIL)
-        else:
-            rec = self.auto.on_valid_photo(
-                res.ring_state, res.shaft_present, res.a_present)
+    @Slot(object, object, object)
+    def _auto_on_judged(self, rec, frame, res):
+        """消费线程判定完成 → 主线程更新预览与表格。"""
+        if frame is not None and res is not None:
+            self.last_frame = frame
+            qimg = bgr_to_qimage(res.overlay)
+            if qimg and not self.preview.size().isEmpty():
+                self.preview.setPixmap(QPixmap.fromImage(
+                    qimg.scaled(self.preview.size(), Qt.KeepAspectRatio,
+                                Qt.SmoothTransformation)))
         self._auto_after_record(rec)
-
-        if self.auto.state == AutoState.MISSING:
-            self._auto_stop("漏装报警：请检查轴承后点「复位」")
-            return
-        if self.cfg.auto_flow.save_captures and rec is not None and rec.event in (
-                AutoEvent.FLOW_START, AutoEvent.BEARING_OK,
-                AutoEvent.CYCLE_OK, AutoEvent.MISSING_BEARING):
+        # 关键事件帧另存一份到 pic/auto（队列 done/ 里也有全量归档）
+        if (self.cfg.auto_flow.save_captures and rec is not None
+                and frame is not None
+                and rec.event in (AutoEvent.FLOW_START, AutoEvent.BEARING_OK,
+                                  AutoEvent.CYCLE_OK, AutoEvent.MISSING_BEARING)):
             folder = os.path.join(HERE, self.cfg.paths.captures, "auto")
             os.makedirs(folder, exist_ok=True)
             name = (f"{datetime.now():%Y%m%d_%H%M%S}_{rec.photo_no:03d}_"
                     f"{rec.event.value}.jpg")
             imwrite_unicode(os.path.join(folder, name), frame)
+        if self.auto.state == AutoState.MISSING:
+            self._auto_stop("漏装报警：请检查轴承后点「复位」")
+
+    @Slot(str, str)
+    def _auto_on_judge_fail(self, stage, reason):
+        self._log(f"[判定] {stage}：{reason}")
+
+    @Slot(int)
+    def _auto_on_backlog(self, n):
+        self._set_status(f"判定积压 {n} 张（判定跟不上拍照）", "#BA7517")
+        self._log(f"[判定] 积压 {n} 张，超过背压阈值")
+
+    @Slot(str)
+    def _auto_on_judge_status(self, msg):
+        self._log(f"[判定] {msg}")
 
     @Slot(str, str)
     def _auto_on_shot_error(self, stage, reason):
-        event = (AutoEvent.CAPTURE_FAIL if stage == "拍照失败"
-                 else AutoEvent.DETECT_FAIL)
-        rec = self.auto.on_invalid(f"{stage}：{reason}", event=event)
-        self._auto_after_record(rec)
-        if self.auto.state == AutoState.MISSING:
-            self._auto_stop(f"{stage}过多：{reason}")
+        # v1.1.0：主线程绝不写状态机。拍照失败只记日志，
+        # 连续失败由 JudgeWorker 的 check_timeout 在消费线程统一判漏装。
+        self._log(f"[拍照] {stage}：{reason}（不计有效照片，等待重试）")
 
     _AUTO_NODE_FAULT_EVENTS = ("MISSING_BEARING", "PHOTO_TIMEOUT")
 
@@ -1768,7 +1853,11 @@ def main():
     win.show()
 
     if "--selftest" in sys.argv:
-        win._apply_demo_mode()
+        # 无相机自测：把图源切为 files + 内置 demo_images 目录，纯离线跑
+        win.cfg_source.setCurrentText("files")
+        win.cfg_filedir.setEditText(resource_path("demo_images"))
+        win._apply_settings()
+        win._connect()
         win._start_grab()
 
         def finish():

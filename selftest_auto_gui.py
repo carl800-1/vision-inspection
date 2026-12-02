@@ -29,7 +29,6 @@ def main():
     win.show()
     win.cfg_source.setCurrentText("files")
     win.cfg_filedir.setEditText(folder)
-    win.demo_btn.setChecked(False)
     win._apply_settings()   # 把设置页 UI 同步进 cfg，再用文件图源连接
     win._connect()
     win.auto_interval.setValue(200)

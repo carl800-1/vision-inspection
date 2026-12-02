@@ -22,11 +22,12 @@ def imread_unicode(path: str, flags: int = cv2.IMREAD_COLOR):
         return None
 
 
-def imwrite_unicode(path: str, img: np.ndarray) -> bool:
+def imwrite_unicode(path: str, img: np.ndarray, ext: str = "") -> bool:
+    """兼容中文路径的 imwrite；ext 可显式指定编码（.part 临时文件传 ".jpg"）。"""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    ext = os.path.splitext(path)[1] or ".jpg"
+    ext = ext or (os.path.splitext(path)[1] or ".jpg")
     try:
         ok, buf = cv2.imencode(ext, img)
         if not ok:

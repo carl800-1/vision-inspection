@@ -141,6 +141,7 @@ class HikCameraBackend(CameraBackend):
     def __init__(self):
         self.cam = None
         self._opened = False
+        self.mvs_params: dict = {}   # 连接时读回的相机真实参数（MVS 调好的值）
 
     def enumerate(self) -> List[str]:
         prepare_mvs_dll_path()
@@ -152,8 +153,32 @@ class HikCameraBackend(CameraBackend):
         prepare_mvs_dll_path()
         from hik_camera import HikCamera
         self.cam = HikCamera(device_id)
-        self.cam.__enter__()
+        # hik_camera.__enter__() 内部会调 setting() → 强制 ExposureAuto=Continuous，
+        # 冲掉 MVS 客户端调好的曝光。这里换成轻量版：只设 RGB8 像素格式，不动曝光/增益。
+        def _setting_keep_mvs():
+            try:
+                self.cam.set_rgb()
+            except AssertionError:
+                pass
+        self.cam.setting = _setting_keep_mvs
+        try:
+            self.cam.__enter__()
+        except AssertionError as exc:
+            # hik_camera 内部多为裸 assert，错误码被吞；给出实际排查方向
+            raise RuntimeError(
+                f"打开相机 {device_id} 失败（0x80000203 通常是被 MVS 客户端独占）："
+                f"请先在 MVS 里停止取流并关闭 MVS 客户端，再重试；"
+                f"或确认 IP 可 ping 通。可在参数设置页点「测试连接」看细节。"
+            ) from exc
         self._opened = True
+        # 回读 MVS 里调好的真实参数，供界面显示与「沿用 MVS 参数」使用
+        self.mvs_params = {}
+        for key in ("ExposureAuto", "ExposureTime", "Gain", "PixelFormat",
+                    "TriggerMode", "TriggerSource"):
+            try:
+                self.mvs_params[key] = self.cam[key]
+            except Exception:
+                pass
         return True
 
     def disconnect(self) -> None:
@@ -167,9 +192,27 @@ class HikCameraBackend(CameraBackend):
     def configure(self, cfg: CameraConfig) -> None:
         if not self._opened:
             return
+        # 沿用 MVS 调好的参数：完全不写曝光/增益，并把真实值回读供界面显示
+        if getattr(cfg, "use_mvs_params", True):
+            self.mvs_params = {}
+            for key in ("ExposureAuto", "ExposureTime", "Gain", "PixelFormat",
+                        "TriggerMode", "TriggerSource"):
+                try:
+                    self.mvs_params[key] = self.cam[key]
+                except Exception:
+                    pass
+            return
+        # 程序参数模式：按配置强制写入（MVS 节点的 ExposureTime 单位就是 μs）
         self.cam["ExposureAuto"] = "Off" if not cfg.exposure_auto else "Continuous"
-        self.cam["ExposureTime"] = int(cfg.exposure_us * 1000)
+        self.cam["ExposureTime"] = int(cfg.exposure_us)
         self.cam["Gain"] = float(cfg.gain)
+        self.mvs_params = {}
+        for key in ("ExposureAuto", "ExposureTime", "Gain", "PixelFormat",
+                    "TriggerMode", "TriggerSource"):
+            try:
+                self.mvs_params[key] = self.cam[key]
+            except Exception:
+                pass
 
     def grab(self):
         if not self._opened:
@@ -180,10 +223,11 @@ class HikCameraBackend(CameraBackend):
         return rgb if rgb.ndim == 2 else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
-def create_backend(cfg: CameraConfig, demo_images: dict) -> CameraBackend:
-    source = (cfg.source or "demo").lower()
+def create_backend(cfg: CameraConfig) -> CameraBackend:
+    """按配置创建图源后端：hik（海康相机）或 files（本地图片序列）。"""
+    source = (cfg.source or "hik").lower()
     if source in ("hik", "camera", "mv"):
         return HikCameraBackend()
     if source in ("files", "file", "folder"):
         return FileSequenceBackend(cfg.file_dir, cfg.file_loop)
-    return DemoBackend(demo_images)
+    raise ValueError(f"不支持的图源：{cfg.source}（可选 hik / files）")

@@ -66,3 +66,11 @@ _ui_smoke_inbox/
 _auto_smoke_imgs/
 demo_flow_inbox/
 _verify_*.py
+_open_diag.py
+_grab_diag*.py
+_grab_save.py
+_grab*_out.txt
+probe_captures/
+
+# ===== 相机抓拍 / 队列运行时数据（不入库） =====
+pic/
